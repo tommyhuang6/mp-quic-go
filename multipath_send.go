@@ -20,6 +20,15 @@ type MultipathPacingWaiter interface {
 	ShouldWaitForPacedPath(ready, paced PathID, delay time.Duration, inFlight ByteCount) bool
 }
 
+// MultipathStreamPathSelector may temporarily avoid a degraded data path
+// for STREAM packets only. It must not block. An invalid ID or false leaves
+// normal selection unchanged. ACKs and probes may still use either path.
+type MultipathStreamPathSelector interface {
+	PreferStreamPath(now time.Time, first, second PathID) (PathID, bool)
+}
+
+const maxStreamPathWait = 25 * time.Millisecond
+
 // The anti-amplification factor, see section 8 of RFC 9000.
 const amplificationFactor = 3
 
@@ -333,8 +342,13 @@ func (c *Conn) sendMultipathPackets(now monotime.Time) error {
 		return c.sendMultipathPacketsWithGSO(usable[0], now)
 	}
 	dataPaths := c.multipathDataPaths(usable)
+	guard, _ := c.multipathController.(MultipathStreamPathSelector)
 	for {
-		path, waitUntil := c.selectMultipathSendPath(dataPaths, now)
+		paths := dataPaths
+		if guard != nil && len(dataPaths) == 2 {
+			paths = c.streamSendPaths(guard, dataPaths, now)
+		}
+		path, waitUntil := c.selectMultipathSendPath(paths, now)
 		if !waitUntil.IsZero() {
 			// Reuse the connection timer, not a sleep. ACKs can still be sent
 			// now; PTO and path probes run before data on every wakeup.
@@ -342,7 +356,19 @@ func (c *Conn) sendMultipathPackets(now monotime.Time) error {
 			return c.maybeSendMultipathAckOnlyPacket(usable, now)
 		}
 		if path == nil {
-			return c.handleMultipathSendBlocked(dataPaths, usable, now)
+			err := c.handleMultipathSendBlocked(paths, usable, now)
+			if len(paths) < len(dataPaths) {
+				// A congestion block suppresses the pacing timer. Keep ACK
+				// and loss timers active and wake even if the peer goes quiet.
+				c.blocked = blockModeNone
+				if c.mp.streamWaitUntil.IsZero() {
+					c.mp.streamWaitUntil = now.Add(maxStreamPathWait)
+				}
+				if !c.pacingDeadline.After(now) || c.pacingDeadline.After(c.mp.streamWaitUntil) {
+					c.pacingDeadline = c.mp.streamWaitUntil
+				}
+			}
+			return err
 		}
 		buf := getPacketBuffer()
 		ecn := c.pathECN(path)
@@ -368,6 +394,52 @@ func (c *Conn) sendMultipathPackets(now monotime.Time) error {
 			return nil
 		}
 	}
+}
+
+// streamSendPaths narrows a pair of eligible data paths for one selection
+// only. No path status or persistent preference is changed. Once the wait
+// expires, normal scheduling resumes until a STREAM frame makes progress.
+func (c *Conn) streamSendPaths(guard MultipathStreamPathSelector, paths []*mpPath, now monotime.Time) []*mpPath {
+	if (!c.mp.streamWaitUntil.IsZero() && !now.Before(c.mp.streamWaitUntil)) ||
+		len(c.reinjectionPathQueue) != 0 || c.retransmissionQueue.HasData(protocol.Encryption1RTT) ||
+		(c.datagramQueue != nil && c.datagramQueue.Peek() != nil) {
+		return paths
+	}
+	f := c.framer
+	fresh, lost := f.pendingStreamData()
+	if !fresh || lost { // Never wait for a path to repair a hole in an ordered stream.
+		return paths
+	}
+	// Release every framer lock before invoking application code.
+	f.controlFrameMutex.Lock()
+	control := len(f.controlFrames) != 0 || len(f.streamsWithControlFrames) != 0 || len(f.pathResponses) != 0
+	f.controlFrameMutex.Unlock()
+	if control {
+		return paths
+	}
+	var ready bool
+	for _, p := range paths {
+		if !p.usable() || p.failureDue || p.pingDue || p.challengeDue || len(p.frames) != 0 ||
+			c.observedAddrDue(p.id) || c.mp.failures.potentiallyFailed(p.id) {
+			return paths
+		}
+		mode := c.sentPacketHandler.SendModeForPath(p.id, now)
+		if mode == ackhandler.SendAny {
+			ready = true
+		} else if mode != ackhandler.SendAck && mode != ackhandler.SendPacingLimited {
+			return paths // PTO or hard blocked
+		}
+	}
+	if ready {
+		if id, ok := guard.PreferStreamPath(now.ToTime(), paths[0].id, paths[1].id); ok {
+			for i, p := range paths {
+				if p.id == id {
+					return paths[i : i+1]
+				}
+			}
+		}
+	}
+	return paths
 }
 
 // sendMultipathPacketsWithGSO sends packets on a single path, using Generic Segmentation Offload.
