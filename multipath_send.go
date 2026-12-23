@@ -3,12 +3,22 @@ package quic
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/qoke/mp-quic-go/internal/ackhandler"
 	"github.com/qoke/mp-quic-go/internal/monotime"
 	"github.com/qoke/mp-quic-go/internal/protocol"
 	"github.com/qoke/mp-quic-go/internal/wire"
 )
+
+// MultipathPacingWaiter is an optional extension of MultipathController.
+// With exactly two data paths, it may defer fresh bulk STREAM data until the
+// other path's pacer allows sending (at most 2 ms). It must not block.
+// Controllers implementing this interface also receive STREAM retransmission
+// hints in PathSelectionContext.HasRetransmission.
+type MultipathPacingWaiter interface {
+	ShouldWaitForPacedPath(ready, paced PathID, delay time.Duration, inFlight ByteCount) bool
+}
 
 // The anti-amplification factor, see section 8 of RFC 9000.
 const amplificationFactor = 3
@@ -324,7 +334,13 @@ func (c *Conn) sendMultipathPackets(now monotime.Time) error {
 	}
 	dataPaths := c.multipathDataPaths(usable)
 	for {
-		path := c.selectMultipathSendPath(dataPaths, now)
+		path, waitUntil := c.selectMultipathSendPath(dataPaths, now)
+		if !waitUntil.IsZero() {
+			// Reuse the connection timer, not a sleep. ACKs can still be sent
+			// now; PTO and path probes run before data on every wakeup.
+			c.pacingDeadline = waitUntil
+			return c.maybeSendMultipathAckOnlyPacket(usable, now)
+		}
 		if path == nil {
 			return c.handleMultipathSendBlocked(dataPaths, usable, now)
 		}
@@ -337,6 +353,9 @@ func (c *Conn) sendMultipathPackets(now monotime.Time) error {
 				return nil
 			}
 			return err
+		}
+		if len(p.StreamFrames) > 0 {
+			c.mp.streamWaitUntil = 0
 		}
 		c.sendOnPath(path, buf, 0, ecn)
 		c.maybeDuplicateFrames(&p, path, now)
@@ -458,20 +477,34 @@ func (c *Conn) appendMultipathDataPathsWithoutPreference(paths, usable []*mpPath
 // Otherwise, the multipath controller selects the path. If it doesn't select one of these paths,
 // packets are sent on these paths in round-robin order. Since a path is only selected when its congestion controller
 // and pacer allow sending, paths that can send at a higher rate are selected more often.
-func (c *Conn) selectMultipathSendPath(dataPaths []*mpPath, now monotime.Time) *mpPath {
+// The optional second return value is an absolute pacing deadline.
+func (c *Conn) selectMultipathSendPath(dataPaths []*mpPath, now monotime.Time) (*mpPath, monotime.Time) {
 	candidates := c.mp.candidatePaths[:0]
+	var paced *mpPath
 	for _, path := range dataPaths {
-		if c.sentPacketHandler.SendModeForPath(path.id, now) == ackhandler.SendAny {
+		mode := c.sentPacketHandler.SendModeForPath(path.id, now)
+		if mode == ackhandler.SendAny {
 			candidates = append(candidates, path)
+		} else if mode == ackhandler.SendPacingLimited {
+			paced = path
 		}
 	}
 	c.mp.candidatePaths = candidates
 	if len(candidates) == 0 {
-		return nil
+		return nil, 0
 	}
 	selected := c.reinjectionTargetPath(candidates)
-	if selected == nil {
-		selected = c.controllerSelectPath(candidates, now)
+	if selected == nil && c.multipathController != nil {
+		retransmit := c.retransmissionQueue.HasData(protocol.Encryption1RTT)
+		if waiter, ok := c.multipathController.(MultipathPacingWaiter); ok {
+			fresh, lost := c.framer.pendingStreamData()
+			retransmit = retransmit || lost
+			if len(dataPaths) == 2 && paced != nil && fresh && !retransmit &&
+				c.waitForPacedPath(waiter, candidates[0], paced, now) {
+				return nil, c.mp.streamWaitUntil
+			}
+		}
+		selected = c.controllerSelectPath(candidates, now, retransmit)
 	}
 	if selected == nil {
 		for _, path := range candidates {
@@ -485,7 +518,26 @@ func (c *Conn) selectMultipathSendPath(dataPaths []*mpPath, now monotime.Time) *
 		}
 	}
 	c.mp.lastSendPathID = selected.id
-	return selected
+	return selected, 0
+}
+
+func (c *Conn) waitForPacedPath(waiter MultipathPacingWaiter, ready, paced *mpPath, now monotime.Time) bool {
+	flight := c.sentPacketHandler.BytesInFlight()
+	if flight < 4*protocol.MinInitialPacketSize || c.mp.HasPathFrames(ready.id) ||
+		(c.datagramQueue != nil && c.datagramQueue.Peek() != nil) {
+		return false
+	}
+	deadline := c.sentPacketHandler.TimeUntilSendForPath(paced.id)
+	delay := deadline.Sub(now)
+	// Incoming ACKs and outgoing ACK-only packets can change the pacing
+	// deadline. Never let them extend a wait without STREAM progress.
+	if delay <= 0 || delay > 2*time.Millisecond ||
+		(!c.mp.streamWaitUntil.IsZero() && deadline.After(c.mp.streamWaitUntil)) ||
+		!waiter.ShouldWaitForPacedPath(ready.id, paced.id, delay, flight) {
+		return false
+	}
+	c.mp.streamWaitUntil = deadline
+	return true
 }
 
 // reinjectionTargetPath returns the path that the reinjection policy selected for the lost frames that are queued for
@@ -518,11 +570,8 @@ func (c *Conn) reinjectionTargetPath(candidates []*mpPath) *mpPath {
 }
 
 // controllerSelectPath asks the multipath controller to select one of the candidate paths.
-// It returns nil if there's no controller, or if the controller didn't select one of the candidates.
-func (c *Conn) controllerSelectPath(candidates []*mpPath, now monotime.Time) *mpPath {
-	if c.multipathController == nil {
-		return nil
-	}
+// It returns nil if the controller didn't select one of the candidates.
+func (c *Conn) controllerSelectPath(candidates []*mpPath, now monotime.Time, retransmit bool) *mpPath {
 	infos := c.mp.candidateInfos[:0]
 	for _, path := range candidates {
 		infos = append(infos, c.mpPathInfo(path))
@@ -530,7 +579,7 @@ func (c *Conn) controllerSelectPath(candidates []*mpPath, now monotime.Time) *mp
 	c.mp.candidateInfos = infos
 	info, ok := c.multipathController.SelectPath(PathSelectionContext{
 		Now:               now.ToTime(),
-		HasRetransmission: c.retransmissionQueue.HasData(protocol.Encryption1RTT),
+		HasRetransmission: retransmit,
 		BytesInFlight:     c.sentPacketHandler.BytesInFlight(),
 		PathCongestion:    c.pathCongestionFunc,
 		Paths:             infos,

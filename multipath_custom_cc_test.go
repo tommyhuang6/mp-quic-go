@@ -12,6 +12,7 @@ import (
 )
 
 type testPathCC struct {
+	controller           MultipathController
 	lastSent, flight     int64
 	acked, lost          int
 	badOrder, persistent bool
@@ -36,6 +37,10 @@ func (c *testPathCC) OnCongestionEventEx(_ int64, _ time.Time, acked, lost []CCP
 	c.lost += len(lost)
 }
 
+func (c *testPathCC) BindMultipathController(controller MultipathController) {
+	c.controller = controller
+}
+
 func TestMultipathCCFactory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		paths := make(map[uint64]*testPathCC)
@@ -54,6 +59,7 @@ func TestMultipathCCFactory(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, paths, 2)
 		for _, cc := range paths {
+			require.Equal(t, p.client.multipathController, cc.controller)
 			require.False(t, cc.badOrder)
 			require.Positive(t, cc.acked)
 		}

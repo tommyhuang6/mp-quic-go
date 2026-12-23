@@ -4314,6 +4314,7 @@ type multipathPathStateUpdater interface {
 }
 
 type packetObserverFanout struct {
+	packetCopySource
 	observers []ackhandler.PacketObserver
 }
 
@@ -4404,8 +4405,9 @@ func (c *Conn) setupMultipathObservers() {
 	}
 
 	var observers []ackhandler.PacketObserver
+	source := packetCopySource{conn: c}
 	if c.multipathObserver != nil {
-		observers = append(observers, &multipathPacketObserver{conn: c})
+		observers = append(observers, &multipathPacketObserver{source})
 	}
 	if c.multipathReinjectionManager != nil {
 		observers = append(observers, &multipathReinjectionObserver{manager: c.multipathReinjectionManager})
@@ -4416,7 +4418,7 @@ func (c *Conn) setupMultipathObservers() {
 	if len(observers) == 1 {
 		c.sentPacketHandler.SetPacketObserver(observers[0])
 	} else {
-		c.sentPacketHandler.SetPacketObserver(&packetObserverFanout{observers: observers})
+		c.sentPacketHandler.SetPacketObserver(&packetObserverFanout{packetCopySource: source, observers: observers})
 	}
 }
 
@@ -4445,8 +4447,16 @@ func packetInfoFromPathInfo(path PathInfo) packetInfo {
 	return info
 }
 
-type multipathPacketObserver struct {
+type packetCopySource struct {
 	conn *Conn
+}
+
+func (s packetCopySource) SendingCopies() bool {
+	return s.conn.mp != nil && s.conn.mp.sendingCopies
+}
+
+type multipathPacketObserver struct {
+	packetCopySource
 }
 
 func (o *multipathPacketObserver) OnPacketSent(ev ackhandler.PacketEvent) {
@@ -4542,13 +4552,9 @@ func (c *Conn) toPathEvent(ev ackhandler.PacketEvent) PathEvent {
 		AckEliciting:    ev.IsAckEliciting,
 		IsPathProbe:     ev.IsPathProbePacket,
 		IsPathMTUProbe:  ev.IsPathMTUProbePacket,
+		IsDuplicate:     ev.IsDuplicate,
 		SentAt:          ev.SendTime.ToTime(),
 		EventAt:         ev.EventTime.ToTime(),
-	}
-	// With IETF Multipath QUIC, packets carrying copies of frames sent on another path are registered with
-	// sendingCopies set (see sendFrameCopies).
-	if c.mp != nil && c.mp.sendingCopies {
-		event.IsDuplicate = true
 	}
 	if stats := c.sentPacketHandler.GetPathRTTStats(ev.PathID); stats != nil {
 		event.SmoothedRTT = stats.SmoothedRTT()

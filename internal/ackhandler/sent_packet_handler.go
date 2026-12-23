@@ -686,6 +686,11 @@ func (h *sentPacketHandler) SentPacket(
 	p.PathID = r.id
 	isAckEliciting := p.IsAckEliciting()
 	if h.packetObserver != nil {
+		// Capture the copy flag at registration. ACKs and losses arrive after
+		// the connection has finished sending copies.
+		if source, ok := h.packetObserver.(interface{ SendingCopies() bool }); ok {
+			p.isDuplicate = source.SendingCopies()
+		}
 		h.packetObserver.OnPacketSent(newPacketEvent(pn, p, t))
 	}
 

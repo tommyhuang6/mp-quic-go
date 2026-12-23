@@ -17,6 +17,7 @@ type PacketEvent struct {
 	IsAckEliciting       bool
 	IsPathProbePacket    bool
 	IsPathMTUProbePacket bool
+	IsDuplicate          bool
 	SendTime             monotime.Time
 	EventTime            monotime.Time
 	Frames               []Frame
@@ -39,6 +40,7 @@ func newPacketEvent(pn protocol.PacketNumber, p *packet, eventTime monotime.Time
 		IsAckEliciting:       p.IsAckEliciting(),
 		IsPathProbePacket:    p.isPathProbePacket,
 		IsPathMTUProbePacket: p.IsPathMTUProbePacket,
+		IsDuplicate:          p.isDuplicate,
 		SendTime:             p.SendTime,
 		EventTime:            eventTime,
 		Frames:               p.Frames,
@@ -82,6 +84,7 @@ type packet struct {
 
 	includedInBytesInFlight bool
 	isPathProbePacket       bool
+	isDuplicate             bool
 	// The frames of the packet were retransmitted in a PTO probe packet.
 	// The packet is no longer outstanding, but it stays in the sent packet history until it is acknowledged
 	// or declared lost: its loss can establish persistent congestion (section 7.6 of RFC 9002).
@@ -125,6 +128,7 @@ func getPacket() *packet {
 	p.IsPathMTUProbePacket = false
 	p.includedInBytesInFlight = false
 	p.isPathProbePacket = false
+	p.isDuplicate = false
 	p.probed = false
 	return p
 }

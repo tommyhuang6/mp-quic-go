@@ -80,6 +80,14 @@ func newFramer(connFlowController *connectionFlowController) *framer {
 	}
 }
 
+// pendingStreamData reports fresh and lost STREAM data separately. Lost
+// STREAM frames don't appear in the connection's control retransmission queue.
+func (f *framer) pendingStreamData() (fresh, retransmission bool) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	return len(f.activeStreams) != 0, len(f.retransmissionStreams) != 0
+}
+
 func (f *framer) HasData() bool {
 	f.controlFrameMutex.Lock()
 	hasControlFrames := len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0

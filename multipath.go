@@ -117,6 +117,8 @@ type multipathState struct {
 	pathAcks [4]ackhandler.PathAck
 	// the path that the last packet selected by the scheduler was sent on
 	lastSendPathID protocol.PathID
+	// Latest wakeup allowed for the current optional wait, until a STREAM frame is sent.
+	streamWaitUntil monotime.Time
 	// Set while a packet containing copies of frames sent on another path is registered (see sendFrameCopies).
 	sendingCopies bool
 	// Per connection (not per shared Config), only used by the send loop.
@@ -529,7 +531,16 @@ func (c *Conn) activateMultipath() error {
 	c.mp.active = true
 	c.mp.paths[0].maxDatagramSize = protocol.ByteCount(c.config.InitialPacketSize)
 	if c.config.MultipathCCFactory != nil {
-		c.sentPacketHandler.SetCongestionControlFactory(newMultipathCCFactory(c.config.MultipathCCFactory))
+		factory, controller := c.config.MultipathCCFactory, c.multipathController
+		c.sentPacketHandler.SetCongestionControlFactory(newMultipathCCFactory(func(id uint64, mtu int64, rtt CCRTTStats) MultipathCC {
+			cc := factory(id, mtu, rtt)
+			// Optional connection-local context. Config is shared between connections;
+			// never put path state or a controller instance on the listener.
+			if aware, ok := cc.(interface{ BindMultipathController(MultipathController) }); ok {
+				aware.BindMultipathController(controller)
+			}
+			return cc
+		}))
 	} else if c.config.MultipathCongestionControl == MultipathCongestionControlOLIA {
 		// Every path has its own congestion controller, coupled to the controllers of the other paths
 		// (section 5.3 of draft-ietf-quic-multipath-21). The factory also creates the controller of path 0,
