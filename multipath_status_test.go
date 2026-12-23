@@ -298,6 +298,38 @@ func TestMultipathPotentiallyFailedPathThenNewPath(t *testing.T) {
 	})
 }
 
+// Path 0 fails first and its data moves to path 1. Once path 1 fails too,
+// both paths can send data again. A fresh path must rescue both flights.
+func TestMultipathNewPathAfterConsecutiveFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := newMPCopiesTestConn(t)
+		c := tc.conn
+		tc.sendTestPacket(0, []ackhandler.Frame{{Frame: &wire.PingFrame{}}}, nil)
+		tc.advanceToNextMultipathTimeout(t)
+		require.True(t, c.mp.failures.potentiallyFailed(0))
+		paths, _ := tc.sendTestDataPackets(t, 2)
+		requireOnlyPath(t, paths, 1)
+		tc.advanceToNextMultipathTimeout(t)
+		require.True(t, c.mp.failures.potentiallyFailed(1))
+
+		handler := &countingFrameHandler{}
+		for _, id := range []protocol.PathID{0, 1} {
+			f := &wire.StreamFrame{StreamID: 4, Offset: protocol.ByteCount(id), Data: []byte{42}}
+			tc.sendTestPacket(id, nil, []ackhandler.StreamFrame{{Frame: f, Handler: handler}})
+		}
+		c.handleFailedPaths(monotime.Now())
+		require.Zero(t, handler.lost)
+
+		require.NoError(t, c.peerConnIDs.Add(newTestPathNewConnectionIDFrame(2, 0)))
+		p := tc.newTestPath(newMockPathConn(tc.mockCtrl, tc.remoteAddr, connCapabilities{}))
+		tc.openTestPath(t, p)
+		tc.setTestPathStatus(t, p, PathStatusBackup)
+		paths, _ = tc.sendTestDataPackets(t, 3)
+		requireOnlyPath(t, paths, 2)
+		require.Equal(t, 2, handler.lost)
+	})
+}
+
 // If no backup path is available, potentially failed paths are still used, and not signaled as backup paths.
 func TestMultipathPotentiallyFailedPathWithoutBackup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

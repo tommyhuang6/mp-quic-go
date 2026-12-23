@@ -872,6 +872,11 @@ func (c *Conn) activatePath(path *mpPath, now monotime.Time) error {
 	if primary, ok := c.mp.paths[c.mp.primaryPathID]; !ok || !primary.usable() {
 		c.movePrimaryPath()
 	}
+	// With all previous paths down, even a path whose flight was already
+	// drained can carry more data. Rescue that flight on the first new path.
+	if !c.hasOtherWorkingPath(path.id) {
+		c.rearmFailedPaths(path.id)
+	}
 	c.notifyPathActive(path)
 	// Path.Probe returns now: Conn.Paths must already list the path as active.
 	c.updatePathsSnapshot()
@@ -1220,15 +1225,19 @@ func (c *Conn) pathFailureStateChanged(path *mpPath, failed bool) {
 	if failed {
 		path.failureDue = true
 	} else {
-		// The data sent on paths that failed at the same time as this path can now be retransmitted on this path.
-		for _, id := range c.mp.pathIDs {
-			if id != path.id && c.mp.failures.potentiallyFailed(id) {
-				c.mp.paths[id].failureDue = true
-			}
-		}
+		c.rearmFailedPaths(path.id)
 	}
 	c.notifyPathFailureState(path.id, failed)
 	c.scheduleSending()
+}
+
+// A new or recovered path can take over data sent while every path was down.
+func (c *Conn) rearmFailedPaths(except protocol.PathID) {
+	for _, id := range c.mp.pathIDs {
+		if id != except && c.mp.failures.potentiallyFailed(id) {
+			c.mp.paths[id].failureDue = true
+		}
+	}
 }
 
 // hasOtherWorkingPath says if a path other than the given one can be used for sending, and didn't potentially fail.
