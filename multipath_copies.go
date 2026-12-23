@@ -2,6 +2,7 @@ package quic
 
 import (
 	"slices"
+	"time"
 
 	"github.com/qoke/mp-quic-go/internal/ackhandler"
 	"github.com/qoke/mp-quic-go/internal/monotime"
@@ -91,8 +92,46 @@ func copyFrame(f wire.Frame) wire.Frame {
 	}
 }
 
+// Track a bounded window of stream ordinals, so a retransmission (or a third
+// path) never duplicates an already copied prefix. Very old ordinals are
+// skipped rather than retaining per-stream state for the connection lifetime.
+type prefixCopyBudget struct {
+	recent [8]monotime.Time
+	next   int
+	top    protocol.StreamID
+	seen   uint64
+}
+
+func (m *multipathState) allowPrefix(f ackhandler.StreamFrame, now monotime.Time) bool {
+	sf := f.Frame
+	// A frame without a handler is itself a copy.
+	if f.Handler == nil || sf.StreamID < 0 || sf.StreamID%4 != 0 || sf.Offset != 0 || len(sf.Data) == 0 || len(sf.Data) > 1150 {
+		return false
+	}
+	if m.prefixCopies == nil {
+		m.prefixCopies = new(prefixCopyBudget)
+	}
+	b := m.prefixCopies
+	if oldest := b.recent[b.next]; !oldest.IsZero() && now.Sub(oldest) < 200*time.Millisecond {
+		return false
+	}
+	ordinal := sf.StreamID / 4
+	if ordinal > b.top {
+		b.seen <<= ordinal - b.top
+		b.top = ordinal
+	}
+	delta := b.top - ordinal
+	if delta >= 64 || b.seen&(1<<delta) != 0 {
+		return false
+	}
+	b.seen |= 1 << delta
+	b.recent[b.next] = now
+	b.next = (b.next + 1) % len(b.recent)
+	return true
+}
+
 // duplicatedFrames returns copies of the frames of a packet that the duplication policy duplicates.
-func duplicatedFrames(policy *MultipathDuplicationPolicy, p *shortHeaderPacket) []wire.Frame {
+func (m *multipathState) duplicatedFrames(policy *MultipathDuplicationPolicy, p *shortHeaderPacket, now monotime.Time) []wire.Frame {
 	var frames []wire.Frame
 	for _, f := range p.Frames {
 		switch f.Frame.(type) {
@@ -110,7 +149,11 @@ func duplicatedFrames(policy *MultipathDuplicationPolicy, p *shortHeaderPacket) 
 		frames = append(frames, copyFrame(f.Frame))
 	}
 	for _, f := range p.StreamFrames {
-		if f.Frame != nil && policy.ShouldDuplicateStream(f.Frame.StreamID) {
+		if f.Frame == nil {
+			continue
+		}
+		whole, prefix := policy.streamMode(f.Frame.StreamID)
+		if whole || (prefix && m.allowPrefix(f, now)) {
 			if cf := copyStreamFrame(f); cf != nil {
 				frames = append(frames, cf)
 			}
@@ -132,7 +175,7 @@ func (c *Conn) maybeDuplicateFrames(p *shortHeaderPacket, sentOn *mpPath, now mo
 	if n <= 0 {
 		return
 	}
-	frames := duplicatedFrames(policy, p)
+	frames := c.mp.duplicatedFrames(policy, p, now)
 	if len(frames) == 0 {
 		return
 	}
@@ -142,7 +185,7 @@ func (c *Conn) maybeDuplicateFrames(p *shortHeaderPacket, sentOn *mpPath, now mo
 		}
 		// Every path gets its own copies: sendFrameCopies might split STREAM frames.
 		if frames == nil {
-			frames = duplicatedFrames(policy, p)
+			frames = c.mp.duplicatedFrames(policy, p, now)
 		}
 		c.sendFrameCopies(path, frames, now)
 		frames = nil

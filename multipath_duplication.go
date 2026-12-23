@@ -16,6 +16,7 @@ type MultipathDuplicationPolicy struct {
 	// DuplicateStreams is a set of stream IDs to always duplicate
 	duplicateStreams    map[protocol.StreamID]bool
 	duplicateAllStreams bool
+	duplicatePrefixes   bool
 
 	// DuplicateCryptoFrames indicates whether to duplicate crypto handshake frames
 	duplicateCryptoFrames bool
@@ -79,9 +80,25 @@ func (p *MultipathDuplicationPolicy) RemoveStreamForDuplication(streamID protoco
 
 // ShouldDuplicateStream returns whether frames for this stream should be duplicated
 func (p *MultipathDuplicationPolicy) ShouldDuplicateStream(streamID protocol.StreamID) bool {
+	whole, _ := p.streamMode(streamID)
+	return whole
+}
+
+// SetDuplicateStreamPrefixes opts into best-effort duplication of the first
+// nonempty frame at offset zero (at most 1150 bytes) of client-initiated
+// bidirectional streams. In each direction at most one extra copy is attempted
+// per stream, and at most eight per connection in any 200 ms. Explicit whole-
+// stream settings take precedence. Disabled by default; also requires Enable.
+func (p *MultipathDuplicationPolicy) SetDuplicateStreamPrefixes(enable bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.duplicatePrefixes = enable
+}
+
+func (p *MultipathDuplicationPolicy) streamMode(id protocol.StreamID) (whole, prefix bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.enabled && (p.duplicateAllStreams || p.duplicateStreams[streamID])
+	return p.enabled && (p.duplicateAllStreams || p.duplicateStreams[id]), p.enabled && p.duplicatePrefixes
 }
 
 // ShouldDuplicateCrypto returns whether crypto frames should be duplicated

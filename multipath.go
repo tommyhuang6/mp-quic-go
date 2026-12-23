@@ -119,6 +119,8 @@ type multipathState struct {
 	lastSendPathID protocol.PathID
 	// Set while a packet containing copies of frames sent on another path is registered (see sendFrameCopies).
 	sendingCopies bool
+	// Per connection (not per shared Config), only used by the send loop.
+	prefixCopies *prefixCopyBudget
 	// used for the paths that are used for sending, to avoid allocations
 	usablePaths    []*mpPath
 	dataPaths      []*mpPath

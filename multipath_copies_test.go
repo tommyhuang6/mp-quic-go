@@ -631,3 +631,91 @@ func TestMultipathDuplicationEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestMultipathDuplicationPrefix(t *testing.T) {
+	policy := NewMultipathDuplicationPolicy()
+	policy.Enable()
+	m := &multipathState{}
+	now := monotime.Now()
+	frame := func(id protocol.StreamID, offset protocol.ByteCount, n int) ackhandler.StreamFrame {
+		return ackhandler.StreamFrame{
+			Frame:   &wire.StreamFrame{StreamID: id, Offset: offset, Data: make([]byte, n)},
+			Handler: &countingFrameHandler{},
+		}
+	}
+	copyFrames := func(frames ...ackhandler.StreamFrame) []wire.Frame {
+		return m.duplicatedFrames(policy, &shortHeaderPacket{StreamFrames: frames}, now)
+	}
+	first := frame(0, 0, 1150)
+	require.Empty(t, copyFrames(first)) // prefix mode off by default
+	policy.SetDuplicateStreamPrefixes(true)
+	policy.Disable()
+	require.Empty(t, copyFrames(first))
+	policy.Enable()
+	copyOnly := frame(0, 0, 10)
+	copyOnly.Handler = nil
+	require.Empty(t, copyFrames(
+		copyOnly, frame(1, 0, 5), frame(2, 0, 5), frame(3, 0, 5),
+		frame(0, 0, 0), frame(0, 1, 10), frame(0, 0, 1151),
+	))
+	require.Nil(t, m.prefixCopies)
+	require.Len(t, copyFrames(first), 1)
+	require.Empty(t, copyFrames(first))
+	require.Len(t, copyFrames(frame(8, 0, 10), frame(4, 0, 10)), 2)
+	require.Empty(t, copyFrames(frame(4, 0, 10)))
+	policy.SetDuplicateStreamPrefixes(false)
+	require.Empty(t, copyFrames(frame(12, 0, 5)))
+	policy.AddStreamForDuplication(12)
+	require.Len(t, copyFrames(frame(12, 100, 1200)), 1) // explicit policy unchanged
+}
+
+func TestMultipathDuplicationPrefixRate(t *testing.T) {
+	policy := NewMultipathDuplicationPolicy()
+	policy.Enable()
+	policy.SetDuplicateStreamPrefixes(true)
+	var a, b multipathState
+	start := monotime.Now()
+	try := func(m *multipathState, id protocol.StreamID, elapsed time.Duration) int {
+		p := shortHeaderPacket{StreamFrames: []ackhandler.StreamFrame{{
+			Frame:   &wire.StreamFrame{StreamID: id, Data: []byte{1}},
+			Handler: &countingFrameHandler{},
+		}}}
+		return len(m.duplicatedFrames(policy, &p, start.Add(elapsed)))
+	}
+	for i := range 8 {
+		require.Equal(t, 1, try(&a, protocol.StreamID(4*i), time.Duration(i)*time.Millisecond))
+	}
+	require.Zero(t, try(&a, 32, 199*time.Millisecond))
+	require.Equal(t, 1, try(&b, 0, 199*time.Millisecond)) // same policy, separate connection
+	require.Equal(t, 1, try(&a, 32, 200*time.Millisecond))
+	require.Zero(t, try(&a, 36, 200*time.Millisecond))
+	require.Equal(t, 1, try(&a, 36, 201*time.Millisecond))
+	require.Zero(t, try(&a, 32, time.Second))
+	require.Equal(t, 1, try(&a, 400, time.Second))
+	require.Zero(t, try(&a, 0, time.Second)) // too old even after bitmap eviction
+}
+
+func TestMultipathDuplicationPrefixEndToEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		policy := NewMultipathDuplicationPolicy()
+		policy.SetDuplicateCryptoFrames(false)
+		policy.SetDuplicateResets(false)
+		policy.SetDuplicateStreamPrefixes(true)
+		policy.Enable()
+		p := newMultipathPathTestPair(t, multipathPathTestOpts{
+			clientConf: func(c *Config) { c.MultipathDuplicationPolicy = policy },
+		})
+		p.openPath(t)
+		time.Sleep(50 * time.Millisecond) // let validation finish and pacers refill
+		p.transfer(t, randomData(256))    // requires byte-exact echo, not a repeated prefix
+		p.close(t)
+		for _, ranges := range []map[protocol.PathID][][2]int64{
+			streamDataByPath(p.clientEvents, true),
+			streamDataByPath(p.serverEvents, false),
+		} {
+			for _, path := range []protocol.PathID{0, 1} {
+				require.Contains(t, ranges[path], [2]int64{0, 256})
+			}
+		}
+	})
+}
