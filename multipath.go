@@ -526,7 +526,9 @@ func (c *Conn) maybeNegotiateMultipath(params *wire.TransportParameters) error {
 func (c *Conn) activateMultipath() error {
 	c.mp.active = true
 	c.mp.paths[0].maxDatagramSize = protocol.ByteCount(c.config.InitialPacketSize)
-	if c.config.MultipathCongestionControl == MultipathCongestionControlOLIA {
+	if c.config.MultipathCCFactory != nil {
+		c.sentPacketHandler.SetCongestionControlFactory(newMultipathCCFactory(c.config.MultipathCCFactory))
+	} else if c.config.MultipathCongestionControl == MultipathCongestionControlOLIA {
 		// Every path has its own congestion controller, coupled to the controllers of the other paths
 		// (section 5.3 of draft-ietf-quic-multipath-21). The factory also creates the controller of path 0,
 		// which continues with the state of the controller used during the handshake.

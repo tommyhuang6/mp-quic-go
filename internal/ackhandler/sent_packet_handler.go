@@ -704,7 +704,9 @@ func (h *sentPacketHandler) SentPacket(
 		}
 	}
 
-	r.congestion.OnPacketSent(t, r.bytesInFlight, pn, size, isAckEliciting)
+	if r.tracksCongestion(encLevel) {
+		r.congestion.OnPacketSent(t, r.bytesInFlight, pn, size, isAckEliciting)
+	}
 
 	if encLevel == protocol.Encryption1RTT && r.ecnTracker != nil {
 		r.ecnTracker.SentPacket(pn, ecn)
@@ -783,6 +785,28 @@ func (h *sentPacketHandler) getPacketNumberSpace(encLevel protocol.EncryptionLev
 	}
 }
 
+type congestionEventFlusher interface {
+	FlushCongestionEvent(protocol.ByteCount, monotime.Time)
+}
+
+// A multipath batch controller indexes packets by application packet number.
+// Initial and Handshake numbers may overlap those numbers on path 0.
+func (r *pathRecovery) tracksCongestion(level protocol.EncryptionLevel) bool {
+	if level == protocol.EncryptionInitial || level == protocol.EncryptionHandshake {
+		_, batched := r.congestion.(congestionEventFlusher)
+		return !batched
+	}
+	return true
+}
+
+// A controller may consume the losses and ACKs of an event as a single batch.
+// The pre-event flight size and all callbacks belong to the same path.
+func (r *pathRecovery) flushCongestionEvent(priorInFlight protocol.ByteCount, eventTime monotime.Time) {
+	if cc, ok := r.congestion.(congestionEventFlusher); ok {
+		cc.FlushCongestionEvent(priorInFlight, eventTime)
+	}
+}
+
 // ReceivedAck processes an ACK frame.
 // With IETF Multipath QUIC, a PATH_ACK frame acknowledges packets sent on the path it names,
 // and an ACK frame acknowledges packets sent on path 0.
@@ -840,6 +864,7 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	if err != nil || len(ackedPackets) == 0 {
 		return false, err
 	}
+	trackCongestion := r.tracksCongestion(encLevel)
 	// update the RTT, if:
 	// * the largest acked is newly acknowledged, AND
 	// * at least one new ack-eliciting packet was acknowledged
@@ -865,7 +890,9 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 				}
 				*largestAckedTime = p.SendTime
 			}
-			r.congestion.MaybeExitSlowStart()
+			if trackCongestion {
+				r.congestion.MaybeExitSlowStart()
+			}
 		}
 	}
 
@@ -888,7 +915,7 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		if h.packetObserver != nil {
 			h.packetObserver.OnPacketAcked(newPacketEvent(p.PacketNumber, p.packet, rcvTime))
 		}
-		if p.includedInBytesInFlight {
+		if p.includedInBytesInFlight && trackCongestion {
 			r.congestion.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
 		}
 		if p.EncryptionLevel == protocol.Encryption1RTT {
@@ -898,6 +925,10 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		if !p.isPathProbePacket {
 			putPacket(p.packet)
 		}
+	}
+
+	if trackCongestion {
+		r.flushCongestionEvent(priorInFlight, rcvTime)
 	}
 
 	// detect spurious losses for application data packets, if the ACK was not reordered
@@ -1397,6 +1428,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 	var persistentCongestion bool
 	prevPN := protocol.InvalidPacketNumber
 
+	trackCongestion := r.tracksCongestion(encLevel)
 	priorInFlight := r.bytesInFlight
 	for pn, p := range pnSpace.history.Packets() {
 		if pn > pnSpace.largestAcked {
@@ -1462,7 +1494,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 				// the bytes in flight need to be reduced no matter if the frames in this packet will be retransmitted
 				h.removeFromBytesInFlight(p)
 				h.queueFramesForRetransmission(p)
-				if !p.IsPathMTUProbePacket {
+				if !p.IsPathMTUProbePacket && trackCongestion {
 					r.congestion.OnCongestionEvent(pn, p.Length, priorInFlight)
 					persistentCongestion = h.updatePersistentCongestion(r, p, &pcStart, pcDuration) || persistentCongestion
 				}
@@ -1472,7 +1504,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 			}
 		}
 	}
-	if persistentCongestion {
+	if persistentCongestion && trackCongestion {
 		if h.logger.Debug() {
 			h.logger.Debugf("\tpersistent congestion (%s)", encLevel)
 		}
@@ -1545,7 +1577,11 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 			})
 		}
 		// Early retransmit or time loss detection
+		priorInFlight := r.bytesInFlight
 		h.detectLostPackets(now, encLevel, lossPathID)
+		if r.tracksCongestion(encLevel) {
+			r.flushCongestionEvent(priorInFlight, now)
+		}
 		return nil
 	}
 
@@ -1929,6 +1965,9 @@ func (h *sentPacketHandler) DeclareOutstandingLost(pathID protocol.PathID, now m
 		if r.ecnTracker != nil {
 			r.ecnTracker.LostPacket(pn)
 		}
+	}
+	if declaredLost {
+		r.flushCongestionEvent(priorInFlight, now)
 	}
 	r.space.lossTime = 0
 	h.setLossDetectionTimer(now)

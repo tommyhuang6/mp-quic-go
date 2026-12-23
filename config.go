@@ -152,6 +152,7 @@ func populateConfig(config *Config) *Config {
 		MultipathController:              config.MultipathController,
 		MultipathControllerFactory:       config.MultipathControllerFactory,
 		MultipathCongestionControl:       config.MultipathCongestionControl,
+		MultipathCCFactory:               config.MultipathCCFactory,
 		MultipathDuplicationPolicy:       config.MultipathDuplicationPolicy,
 		MultipathReinjectionPolicy:       config.MultipathReinjectionPolicy,
 		MultipathAutoPaths:               config.MultipathAutoPaths,

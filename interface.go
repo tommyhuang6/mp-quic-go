@@ -481,6 +481,10 @@ type Config struct {
 	// MultipathCongestionControl selects the congestion control used on multipath connections.
 	// It defaults to MultipathCongestionControlReno.
 	MultipathCongestionControl MultipathCongestionControl
+	// MultipathCCFactory creates a congestion controller for each path, including path 0,
+	// after multipath is negotiated. It must return a new, non-nil controller for each call.
+	// If nil, MultipathCongestionControl is used. Otherwise the factory takes precedence.
+	MultipathCCFactory func(pathID uint64, mtu int64, rtt CCRTTStats) MultipathCC
 	// MultipathDuplicationPolicy enables packet duplication across paths.
 	// Every path has its own packet number space: the selected frames are copied,
 	// and the copies are sent in separate packets on other paths. They are never retransmitted.

@@ -107,7 +107,7 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 		}
 
 		switch fn := typ.Field(i).Name; fn {
-		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "MultipathControllerFactory":
+		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "MultipathControllerFactory", "MultipathCCFactory":
 			// Can't compare functions.
 		case "Versions":
 			f.Set(reflect.ValueOf([]Version{1, 2, 3}))
@@ -245,6 +245,17 @@ func TestConfigDefaultValues(t *testing.T) {
 	require.EqualValues(t, protocol.DefaultMaxIncomingUniStreams, c.MaxIncomingUniStreams)
 	require.False(t, c.DisablePathMTUDiscovery)
 	require.Nil(t, c.GetConfigForClient)
+	require.Nil(t, c.MultipathCCFactory)
+	require.Equal(t, MultipathCongestionControlReno, c.MultipathCongestionControl)
+}
+
+func TestConfigMultipathCCFactory(t *testing.T) {
+	c := &Config{
+		MultipathCCFactory: func(uint64, int64, CCRTTStats) MultipathCC {
+			panic("factory called during configuration")
+		},
+	}
+	require.NotNil(t, populateConfig(c.Clone()).MultipathCCFactory)
 }
 
 func TestConfigZeroLimits(t *testing.T) {
