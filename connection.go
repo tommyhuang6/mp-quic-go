@@ -2932,7 +2932,7 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, frameType wire.FrameType, en
 	if c.mp != nil && c.mp.active {
 		if path, ok := c.mp.paths[frame.PathID]; ok {
 			c.maybeUpdatePathMTU(path)
-			c.multipathAckReceived(path)
+			c.multipathAckReceived(path, frame, rcvTime)
 		}
 	} else if c.mtuDiscoverer != nil {
 		mtu := c.mtuDiscoverer.CurrentSize()
@@ -3807,7 +3807,7 @@ func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol
 	)
 	c.connIDSentPacket(&p)
 	if c.mp != nil && c.mp.active && !p.IsPathMTUProbePacket && (len(p.StreamFrames) > 0 || p.IsAckEliciting()) {
-		c.multipathSentPacket(protocol.PathID(p.PathID), now)
+		c.multipathSentPacket(protocol.PathID(p.PathID), now, len(p.StreamFrames) > 0)
 	}
 }
 

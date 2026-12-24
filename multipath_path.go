@@ -135,7 +135,8 @@ type mpPath struct {
 	reinjectedOnPTO bool
 	// The path potentially failed. Its outstanding packets are declared lost once another path works
 	// (see handleFailedPaths).
-	failureDue bool
+	failureDue  bool
+	streamGuard streamStallGuard
 	// A PING frame is sent on the path, to detect when the path recovers (see handleFailedPaths).
 	pingDue bool
 }
@@ -935,6 +936,9 @@ func (c *Conn) handleMultipathTimers(now monotime.Time) error {
 				}
 				c.pathFailureStateChanged(path, failed)
 			}
+			if due := path.streamGuard.next; !due.IsZero() && !now.Before(due) {
+				c.checkStreamStall(path, now)
+			}
 			if !path.statusUpdateTime.IsZero() && !now.Before(path.statusUpdateTime) {
 				path.statusUpdateTime = 0
 				c.mp.statusUpdateDue = true
@@ -1209,10 +1213,13 @@ func (c *Conn) updatePathStatus(now monotime.Time) {
 }
 
 // multipathSentPacket is called when an ack-eliciting packet was sent on a path.
-func (c *Conn) multipathSentPacket(id protocol.PathID, now monotime.Time) {
+func (c *Conn) multipathSentPacket(id protocol.PathID, now monotime.Time, stream bool) {
 	path, ok := c.mp.paths[id]
 	if !ok || !path.usable() {
 		return
+	}
+	if stream && c.mp.streamStallTimeout > 0 && path.streamGuard.next.IsZero() {
+		path.streamGuard.next = now.Add(c.mp.streamStallTimeout)
 	}
 	if changed, failed := c.mp.failures.sent(id, now.ToTime()); changed {
 		c.pathFailureStateChanged(path, failed)
@@ -1286,7 +1293,15 @@ func (c *Conn) handleFailedPaths(now monotime.Time) {
 }
 
 // multipathAckReceived is called when an ACK or PATH_ACK frame acknowledged a packet sent on a path.
-func (c *Conn) multipathAckReceived(path *mpPath) {
+func (c *Conn) multipathAckReceived(path *mpPath, frame *wire.AckFrame, now monotime.Time) {
+	if g := &path.streamGuard; g.stalled {
+		// The ACK has already been processed by loss recovery. Only gate
+		// reinstatement, never delivery or congestion accounting.
+		if !g.freshProbe(frame, now, c.mp.streamStallTimeout) && c.hasResponsiveAlternative(path) {
+			return
+		}
+		*g = streamStallGuard{}
+	}
 	var smoothedRTT time.Duration
 	if rttStats := c.sentPacketHandler.GetPathRTTStats(path.id); rttStats != nil && rttStats.HasMeasurement() {
 		smoothedRTT = rttStats.SmoothedRTT()

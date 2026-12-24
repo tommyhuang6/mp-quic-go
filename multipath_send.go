@@ -261,6 +261,10 @@ func (c *Conn) sendMultipathPing(path *mpPath, now monotime.Time) error {
 	ecn := c.pathECN(path)
 	c.logShortHeaderPacket(p, ecn, buf.Len())
 	c.registerPackedShortHeaderPacket(p, ecn, now)
+	if g := &path.streamGuard; g.stalled {
+		g.probes[1], g.probes[0] = g.probes[0], stallProbe{pn: p.PacketNumber, sent: now}
+		g.next = now.Add(max(time.Second, c.mp.streamStallTimeout))
+	}
 	c.sendOnPath(path, buf, 0, ecn)
 	return nil
 }

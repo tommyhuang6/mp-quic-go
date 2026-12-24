@@ -82,7 +82,8 @@ type multipathState struct {
 	hasPreferredPath bool
 
 	// detects paths that potentially failed
-	failures *pathFailureDetector
+	failures           *pathFailureDetector
+	streamStallTimeout time.Duration
 	// the state shared by the coupled congestion controllers of the paths, if OLIA is used
 	olia *oliaSharedState
 	// Set when the status signaled for the paths might need to be updated,
@@ -299,6 +300,7 @@ func (m *multipathState) nextTimeout() monotime.Time {
 				update(monotime.FromTime(d))
 			}
 			update(path.statusUpdateTime)
+			update(path.streamGuard.next)
 		case mpPathAbandoned:
 			if !path.zombie || path.abandonRcvd {
 				update(path.retainUntil)
@@ -518,6 +520,13 @@ func (c *Conn) maybeNegotiateMultipath(params *wire.TransportParameters) error {
 		return nil
 	}
 	c.mp = newMultipathState(localInitialMaxPathID(c.config), params.InitialMaxPathID)
+	// Optional, connection-local policy. Controllers without the extension
+	// keep the normal QUIC failure detector and PTO behavior.
+	if policy, ok := c.multipathController.(interface{ MultipathStreamStallTimeout() time.Duration }); ok {
+		if d := policy.MultipathStreamStallTimeout(); d > 0 {
+			c.mp.streamStallTimeout = max(minPathFailureTimeout, d)
+		}
+	}
 	return c.cryptoStreamHandler.EnableMultipath(func() time.Duration {
 		return c.sentPacketHandler.MaxPTO(true)
 	})
