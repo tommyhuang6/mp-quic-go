@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/qoke/mp-quic-go/internal/monotime"
 	"github.com/qoke/mp-quic-go/internal/protocol"
 	"github.com/qoke/mp-quic-go/quicvarint"
 )
@@ -17,6 +18,11 @@ type StreamFrame struct {
 	DataLenPresent bool
 
 	fromPool bool
+
+	// Local fallback metadata, never serialized. Lost frames return to
+	// the send stream with the age of their unacknowledged bytes intact.
+	FirstSent     monotime.Time
+	FirstSentPath protocol.PathID
 }
 
 func ParseStreamFrame(b []byte, typ FrameType, _ protocol.Version) (*StreamFrame, int, error) {
@@ -173,6 +179,7 @@ func (f *StreamFrame) MaybeSplitOffFrame(maxSize protocol.ByteCount, version pro
 	new.Offset = f.Offset
 	new.Fin = false
 	new.DataLenPresent = f.DataLenPresent
+	new.FirstSent, new.FirstSentPath = f.FirstSent, f.FirstSentPath
 
 	// swap the data slices
 	new.Data, f.Data = f.Data, new.Data

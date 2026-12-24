@@ -72,17 +72,18 @@ func (c *Conn) checkStreamStall(path *mpPath, now monotime.Time) {
 			if f.Handler == nil || f.Frame == nil {
 				continue
 			}
-			if deadline := p.SendTime.Add(timeout); now.Before(deadline) {
-				g.next = deadline
-				return
+			if deadline := streamFrameDeadline(f.Frame, path.id, p.SendTime, timeout); now.Before(deadline) {
+				// An older byte range may have been retransmitted in a newer packet.
+				if g.next.IsZero() || deadline.Before(g.next) {
+					g.next = deadline
+				}
+				continue
 			}
 			// Require an explicit primary/backup pair. The blocked path can
 			// itself be the former primary, with a gap left across a switch.
 			for _, id := range c.mp.pathIDs {
 				other := c.mp.paths[id]
 				if id != path.id && other.usable() && (other.isBackup() || path.isBackup()) && !c.mp.failures.potentiallyFailed(id) {
-					g.stalled = true
-					g.next = now.Add(max(time.Second, timeout))
 					c.mp.failures.markStalled(path.id)
 					c.pathFailureStateChanged(path, true)
 					return

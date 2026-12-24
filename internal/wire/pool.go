@@ -29,5 +29,6 @@ func putStreamFrame(f *StreamFrame) {
 	if protocol.ByteCount(cap(f.Data)) != protocol.MaxPacketBufferSize {
 		panic("wire.PutStreamFrame called with packet of wrong size!")
 	}
+	f.FirstSent, f.FirstSentPath = 0, 0
 	pool.Put(f)
 }

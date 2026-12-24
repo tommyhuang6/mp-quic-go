@@ -133,7 +133,7 @@ type multipathState struct {
 }
 
 func newMultipathState(localMaxPathID, peerMaxPathID protocol.PathID) *multipathState {
-	return &multipathState{
+	m := &multipathState{
 		localMaxPathID:       localMaxPathID,
 		peerInitialMaxPathID: peerMaxPathID,
 		peerMaxPathID:        peerMaxPathID,
@@ -141,6 +141,28 @@ func newMultipathState(localMaxPathID, peerMaxPathID protocol.PathID) *multipath
 		pathIDs:              []protocol.PathID{0},
 		failures:             newPathFailureDetector(),
 	}
+	m.failures.fallbackPair = m.hasFallbackPair
+	return m
+}
+
+// Only an opted-in connection with an explicit, validated backup gets
+// the tighter silence deadline. A quiet backup need not have sent data.
+func (m *multipathState) hasFallbackPair() bool {
+	if m.streamStallTimeout <= 0 {
+		return false
+	}
+	var active int
+	var backup bool
+	for _, id := range m.pathIDs {
+		if p := m.paths[id]; p.usable() {
+			active++
+			backup = backup || p.isBackup()
+			if active > 1 && backup {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkPathID checks that a path ID received in a frame doesn't exceed the maximum path ID announced to the peer.

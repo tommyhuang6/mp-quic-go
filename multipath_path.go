@@ -1213,13 +1213,13 @@ func (c *Conn) updatePathStatus(now monotime.Time) {
 }
 
 // multipathSentPacket is called when an ack-eliciting packet was sent on a path.
-func (c *Conn) multipathSentPacket(id protocol.PathID, now monotime.Time, stream bool) {
+func (c *Conn) multipathSentPacket(id protocol.PathID, now monotime.Time, frames []ackhandler.StreamFrame) {
 	path, ok := c.mp.paths[id]
 	if !ok || !path.usable() {
 		return
 	}
-	if stream && c.mp.streamStallTimeout > 0 && path.streamGuard.next.IsZero() {
-		path.streamGuard.next = now.Add(c.mp.streamStallTimeout)
+	if len(frames) > 0 && c.mp.streamStallTimeout > 0 {
+		c.armStreamGuard(path, now, frames)
 	}
 	if changed, failed := c.mp.failures.sent(id, now.ToTime()); changed {
 		c.pathFailureStateChanged(path, failed)
@@ -1231,6 +1231,14 @@ func (c *Conn) pathFailureStateChanged(path *mpPath, failed bool) {
 	c.mp.statusUpdateDue = true
 	if failed {
 		path.failureDue = true
+		// Both an ACK blackout and a STREAM stall require evidence from
+		// a fresh PING to reinstate a path while another one is working.
+		if c.mp.hasFallbackPair() {
+			path.streamGuard = streamStallGuard{
+				stalled: true,
+				next:    monotime.Now().Add(max(time.Second, c.mp.streamStallTimeout)),
+			}
+		}
 	} else {
 		c.rearmFailedPaths(path.id)
 	}

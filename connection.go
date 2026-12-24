@@ -3807,7 +3807,7 @@ func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol
 	)
 	c.connIDSentPacket(&p)
 	if c.mp != nil && c.mp.active && !p.IsPathMTUProbePacket && (len(p.StreamFrames) > 0 || p.IsAckEliciting()) {
-		c.multipathSentPacket(protocol.PathID(p.PathID), now, len(p.StreamFrames) > 0)
+		c.multipathSentPacket(protocol.PathID(p.PathID), now, p.StreamFrames)
 	}
 }
 

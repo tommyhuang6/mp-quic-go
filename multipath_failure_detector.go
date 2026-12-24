@@ -17,6 +17,8 @@ const (
 type pathFailureDetector struct {
 	mu    sync.Mutex
 	paths map[PathID]*pathFailureState
+	// Queried only from the connection run loop. Do not re-enter the detector.
+	fallbackPair func() bool
 }
 
 type pathFailureState struct {
@@ -85,7 +87,7 @@ func (d *pathFailureDetector) deadline(pathID PathID) time.Time {
 		return time.Time{}
 	}
 	// The path is considered potentially failed once the timeout is exceeded.
-	return state.firstUnackedSent.Add(state.timeout() + 1)
+	return state.firstUnackedSent.Add(d.timeout(state) + 1)
 }
 
 // potentiallyFailed says if a path potentially failed.
@@ -112,7 +114,10 @@ func (d *pathFailureDetector) getOrCreate(pathID PathID) *pathFailureState {
 	return state
 }
 
-func (s *pathFailureState) timeout() time.Duration {
+func (d *pathFailureDetector) timeout(s *pathFailureState) time.Duration {
+	if d.fallbackPair != nil && d.fallbackPair() {
+		return min(800*time.Millisecond, max(minPathFailureTimeout, 3*s.smoothedRTT))
+	}
 	return max(minPathFailureTimeout, pathFailureRTTMultiplier*s.smoothedRTT)
 }
 
@@ -123,7 +128,8 @@ func (d *pathFailureDetector) evaluate(state *pathFailureState, now time.Time) (
 	if state.firstUnackedSent.IsZero() || now.IsZero() {
 		return false, state.potentiallyFailed
 	}
-	if now.Sub(state.firstUnackedSent) > state.timeout() {
+	// Avoid inspecting path roles on the hot send path before the minimum.
+	if age := now.Sub(state.firstUnackedSent); age > minPathFailureTimeout && age > d.timeout(state) {
 		if !state.potentiallyFailed {
 			state.potentiallyFailed = true
 			return true, true

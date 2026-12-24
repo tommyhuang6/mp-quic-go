@@ -212,12 +212,17 @@ func (c *Conn) sendMultipathPTOProbes(now monotime.Time) error {
 		}
 		failed := c.mp.failures.potentiallyFailed(id) && c.hasOtherWorkingPath(id)
 		if path.pingDue && c.sentPacketHandler.SendModeForPath(id, now) != ackhandler.SendNone {
-			path.pingDue = false
 			if failed {
+				// An earlier path's probes may have filled the shared queue.
+				if c.sendQueue.WouldBlock() {
+					c.scheduleSending()
+					return nil
+				}
 				if err := c.sendMultipathPing(path, now); err != nil {
 					return err
 				}
 			}
+			path.pingDue = false
 		}
 		if c.sentPacketHandler.SendModeForPath(id, now) != ackhandler.SendPTOAppData {
 			path.reinjectedOnPTO = false
